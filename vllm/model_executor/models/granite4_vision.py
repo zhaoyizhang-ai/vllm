@@ -9,9 +9,10 @@ LoRA support: use --enable-lora --default-mm-loras for LM-only LoRA adapters.
 """
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from fractions import Fraction
 from itertools import islice
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -32,6 +33,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.granite import GraniteForCausalLM, GraniteModel
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -49,12 +51,20 @@ from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    StageMissingLayer,
     WeightsMapper,
     maybe_prefix,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .blip2 import Blip2QFormerModel
 
@@ -415,7 +425,11 @@ class Granite4VisionMultiModalProcessor(
     dummy_inputs=LlavaDummyInputsBuilder,
 )
 class Granite4VisionForConditionalGeneration(
-    nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP
+    nn.Module,
+    SupportsLoRA,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsEncoderCudaGraph,
 ):
     """vLLM implementation of Granite 4 Vision.
 
@@ -593,31 +607,197 @@ class Granite4VisionForConditionalGeneration(
         )
         return all_hidden_states
 
+    @property
+    def _downsampled_grid_side(self) -> int:
+        orig_side = (
+            self.config.vision_config.image_size // self.config.vision_config.patch_size
+        )
+        return int(orig_side * self._downsample_rate)
+
+    @property
+    def _tokens_per_tile(self) -> int:
+        side = self._downsampled_grid_side
+        return side * side
+
+    @staticmethod
+    def _image_sizes_to_cpu(
+        image_sizes: torch.Tensor | list[torch.Tensor] | None,
+    ) -> torch.Tensor | list[torch.Tensor] | None:
+        if image_sizes is None:
+            return None
+        if isinstance(image_sizes, torch.Tensor):
+            return (
+                image_sizes if image_sizes.device.type == "cpu" else image_sizes.cpu()
+            )
+        return [
+            s if not isinstance(s, torch.Tensor) or s.device.type == "cpu" else s.cpu()
+            for s in image_sizes
+        ]
+
+    def _resolve_image_sizes(
+        self,
+        image_sizes: torch.Tensor | list[torch.Tensor] | None,
+        pixel_values: torch.Tensor | list[torch.Tensor],
+    ) -> torch.Tensor | list[torch.Tensor]:
+        if image_sizes is not None:
+            return image_sizes
+        if isinstance(pixel_values, list):
+            batch_size = len(pixel_values)
+        elif pixel_values.dim() == 5:
+            batch_size = int(pixel_values.shape[0])
+        else:
+            batch_size = 0 if pixel_values.shape[0] == 0 else 1
+        if batch_size == 0:
+            return torch.empty((0, 2), dtype=torch.int64)
+        default_size = self.config.vision_config.image_size
+        return torch.tensor(
+            [[default_size, default_size]] * batch_size, dtype=torch.int64
+        )
+
+    def _get_image_num_patches(
+        self,
+        pixel_values: torch.Tensor | list[torch.Tensor],
+        image_sizes: torch.Tensor | list[torch.Tensor],
+    ) -> list[int]:
+        grid_pinpoints = self.config.image_grid_pinpoints
+        patch_size = self.config.vision_config.image_size
+        expected = [
+            image_size_to_num_patches(
+                image_size=imsize,
+                grid_pinpoints=grid_pinpoints,
+                patch_size=patch_size,
+            )
+            for imsize in image_sizes
+        ]
+        if isinstance(pixel_values, list):
+            return [
+                min(int(pv.shape[0]), np_) for pv, np_ in zip(pixel_values, expected)
+            ]
+        if pixel_values.dim() == 5:
+            max_tiles = int(pixel_values.shape[1])
+            return [min(max_tiles, np_) for np_ in expected]
+        return expected
+
+    @staticmethod
+    def _stack_pixel_values(
+        pixel_values: torch.Tensor | list[torch.Tensor],
+        image_num_patches: list[int],
+    ) -> torch.Tensor:
+        if isinstance(pixel_values, list):
+            if len(pixel_values) == 1:
+                return pixel_values[0][: image_num_patches[0]]
+            return torch.cat(
+                [pv[:np_] for pv, np_ in zip(pixel_values, image_num_patches)],
+                dim=0,
+            )
+        if pixel_values.dim() == 5:
+            if pixel_values.shape[0] == 1:
+                return pixel_values[0, : image_num_patches[0]]
+            if all(np_ == pixel_values.shape[1] for np_ in image_num_patches):
+                b, num_patches, c, h, w = pixel_values.shape
+                return pixel_values.reshape(b * num_patches, c, h, w)
+            return torch.cat(
+                [pv[:np_] for pv, np_ in zip(pixel_values, image_num_patches)],
+                dim=0,
+            )
+        return pixel_values
+
+    def _get_output_tokens_for_image(
+        self,
+        image_size: torch.Tensor | Sequence[int],
+        num_tiles: int,
+    ) -> int:
+        downsampled_grid = self._downsampled_grid_side
+        base_tokens = downsampled_grid * downsampled_grid
+        if num_tiles <= 1:
+            return base_tokens + 1
+
+        orig_height, orig_width = (
+            image_size.tolist()
+            if isinstance(image_size, torch.Tensor)
+            else list(image_size)
+        )
+        num_patch_height, num_patch_width = get_anyres_image_grid_shape(
+            (orig_height, orig_width),
+            self.config.image_grid_pinpoints,
+            self.config.vision_config.image_size,
+        )
+        current_height = downsampled_grid * num_patch_height
+        current_width = downsampled_grid * num_patch_width
+
+        aspect_ratio = orig_width / orig_height
+        current_aspect_ratio = current_width / current_height
+        if aspect_ratio > current_aspect_ratio:
+            new_height = int(round(orig_height * (current_width / orig_width), 7))
+            padding = (current_height - new_height) // 2
+            current_height -= 2 * padding
+        else:
+            new_width = int(round(orig_width * (current_height / orig_height), 7))
+            padding = (current_width - new_width) // 2
+            current_width -= 2 * padding
+
+        return base_tokens + current_height * (current_width + 1)
+
+    def _encode_stacked_tiles(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Run vision tower + all deepstack/spatial projectors on stacked tiles.
+
+        Returns packed projected tile features of shape
+        ``(num_tiles, tokens_per_tile, lm_hidden_size * num_levels)``.
+        """
+        select_strategy = self._vision_feature_select_strategy
+        all_hidden_states = self._get_vision_hidden_states(pixel_values)
+
+        projected_levels: list[torch.Tensor] = []
+        for proj_idx, (vision_layer, _) in enumerate(self._deepstack_layer_map):
+            selected = all_hidden_states[vision_layer]
+            if select_strategy == "default":
+                selected = selected[:, 1:]
+            projected_levels.append(self.layerwise_projectors[proj_idx](selected))
+
+        if self._spatial_target_layers:
+            spatial_hidden = all_hidden_states[self._spatial_vision_layer]
+            if select_strategy == "default":
+                spatial_hidden = spatial_hidden[:, 1:]
+            for group_idx in range(len(self._spatial_target_layers)):
+                projected_levels.append(
+                    self.spatial_projectors[group_idx](spatial_hidden)
+                )
+
+        if len(projected_levels) == 1:
+            return projected_levels[0]
+        return torch.cat(projected_levels, dim=-1)
+
     def _pack_and_unpad_image_features(
         self,
         image_features: list[torch.Tensor] | tuple[torch.Tensor, ...],
-        image_sizes: torch.Tensor,
+        image_sizes: torch.Tensor | list[torch.Tensor],
     ) -> list[torch.Tensor]:
         """Reshape, unpad, and pack image features.
 
-        Matches HF Granite4VisionModel.pack_and_unpad_image_features exactly.
+        Supports both single-level ``(num_tiles, tokens_per_tile, lm_hidden)``
+        and multi-level packed ``(num_tiles, tokens_per_tile, lm_hidden * L)``
+        tensors. Matches HF Granite4VisionModel.pack_and_unpad_image_features
+        exactly.
         """
-        config = self.config
-        ds_rate = self._downsample_rate
-        new_image_features = []
+        if not image_features:
+            return []
 
+        config = self.config
+        height = width = self._downsampled_grid_side
+        first = image_features[0]
+        newline_dim = self.image_newline.shape[0]
+        num_levels = first.shape[-1] // newline_dim
+        assert first.shape[-1] == newline_dim * num_levels
+        image_newline = self.image_newline.to(device=first.device, dtype=first.dtype)
+        if num_levels > 1:
+            image_newline = image_newline.repeat(num_levels)
+
+        new_image_features = []
         for image_idx, image_feature in enumerate(image_features):
             if image_feature.shape[0] > 1:
                 # Multi-patch: first is base, rest are high-res
                 base_image_feature = image_feature[0]
                 image_feature = image_feature[1:]
-
-                height = width = (
-                    config.vision_config.image_size // config.vision_config.patch_size
-                )
-                # After QFormer downsampling
-                height = int(height * ds_rate)
-                width = int(width * ds_rate)
 
                 num_patch_height, num_patch_width = get_anyres_image_grid_shape(
                     image_sizes[image_idx],
@@ -625,7 +805,7 @@ class Granite4VisionForConditionalGeneration(
                     config.vision_config.image_size,
                 )
 
-                image_feature = image_feature.view(
+                image_feature = image_feature.reshape(
                     num_patch_height, num_patch_width, height, width, -1
                 )
                 image_feature = (
@@ -639,9 +819,9 @@ class Granite4VisionForConditionalGeneration(
                 image_feature = torch.cat(
                     (
                         image_feature,
-                        self.image_newline[:, None, None]
-                        .expand(*image_feature.shape[:-1], 1)
-                        .to(image_feature.device, image_feature.dtype),
+                        image_newline[:, None, None].expand(
+                            *image_feature.shape[:-1], 1
+                        ),
                     ),
                     dim=-1,
                 )
@@ -651,7 +831,7 @@ class Granite4VisionForConditionalGeneration(
             else:
                 image_feature = image_feature[0]
                 image_feature = torch.cat(
-                    (image_feature, self.image_newline[None].to(image_feature)),
+                    (image_feature, image_newline[None]),
                     dim=0,
                 )
 
@@ -662,7 +842,7 @@ class Granite4VisionForConditionalGeneration(
     def _get_all_layer_features(
         self,
         pixel_values: torch.Tensor | list[torch.Tensor],
-        image_sizes: torch.Tensor,
+        image_sizes: torch.Tensor | list[torch.Tensor] | None,
     ) -> tuple[list[int], list[torch.Tensor]]:
         """Extract deepstack + spatial features for all levels.
 
@@ -676,56 +856,19 @@ class Granite4VisionForConditionalGeneration(
         chunked prefill preserves all levels intact.
 
         """
-        select_strategy = self._vision_feature_select_strategy
-
-        image_num_patches = [
-            image_size_to_num_patches(
-                image_size=imsize,
-                grid_pinpoints=self.config.image_grid_pinpoints,
-                patch_size=self.config.vision_config.image_size,
-            )
-            for imsize in image_sizes
-        ]
-
-        # Strip per-image padding tiles for both batched and list layouts.
-        if isinstance(pixel_values, list) or pixel_values.dim() == 5:
-            pixel_values = torch.cat(
-                [pv[:np_] for pv, np_ in zip(pixel_values, image_num_patches)],
-                dim=0,
-            )
-
-        all_hidden_states = self._get_vision_hidden_states(pixel_values)
-
-        # Collect per-level: (llm_layer, [per_image_tensor, ...])
-        levels: list[tuple[int, list[torch.Tensor]]] = []
-
-        for proj_idx, (vision_layer, llm_layer) in enumerate(self._deepstack_layer_map):
-            selected = all_hidden_states[vision_layer]
-            if select_strategy == "default":
-                selected = selected[:, 1:]
-            projected = self.layerwise_projectors[proj_idx](selected)
-            per_image = self._pack_and_unpad_image_features(
-                torch.split(projected, image_num_patches, dim=0), image_sizes
-            )
-            levels.append((llm_layer, per_image))
-
-        spatial_hidden = all_hidden_states[self._spatial_vision_layer]
-        if select_strategy == "default":
-            spatial_hidden = spatial_hidden[:, 1:]
-        for group_idx, llm_layer in enumerate(self._spatial_target_layers):
-            projected = self.spatial_projectors[group_idx](spatial_hidden)
-            per_image = self._pack_and_unpad_image_features(
-                torch.split(projected, image_num_patches, dim=0), image_sizes
-            )
-            levels.append((llm_layer, per_image))
-
-        llm_layer_indices = [llm_layer for llm_layer, _ in levels]
-        num_images = len(image_sizes)
-        per_image_packed = [
-            torch.cat([levels[lvl][1][img] for lvl in range(len(levels))], dim=-1)
-            for img in range(num_images)
-        ]
-
+        llm_layer_indices = [
+            llm_layer for _, llm_layer in self._deepstack_layer_map
+        ] + list(self._spatial_target_layers)
+        resolved_sizes = self._resolve_image_sizes(image_sizes, pixel_values)
+        image_num_patches = self._get_image_num_patches(pixel_values, resolved_sizes)
+        if not image_num_patches:
+            return llm_layer_indices, []
+        stacked_pixel_values = self._stack_pixel_values(pixel_values, image_num_patches)
+        packed_tiles = self._encode_stacked_tiles(stacked_pixel_values)
+        per_image_packed = self._pack_and_unpad_image_features(
+            torch.split(packed_tiles, image_num_patches, dim=0),
+            resolved_sizes,
+        )
         return llm_layer_indices, per_image_packed
 
     # ----- Multimodal interface -----
@@ -922,3 +1065,298 @@ class Granite4VisionForConditionalGeneration(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        num_levels = len(self._ds_layer_indices)
+        out_hidden_size = self.config.text_config.hidden_size * num_levels
+        missing_types = (StageMissingLayer, PPMissingLayer)
+        if num_levels == 0 or isinstance(self.vision_tower, missing_types):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        if self._deepstack_layer_map and isinstance(
+            self.layerwise_projectors, missing_types
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+        if self._spatial_target_layers and isinstance(
+            self.spatial_projectors, missing_types
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        active_projectors: list[nn.Module] = []
+        if self._deepstack_layer_map:
+            active_projectors.extend(
+                self.layerwise_projectors[: len(self._deepstack_layer_map)]
+            )
+        if self._spatial_target_layers:
+            active_projectors.extend(
+                self.spatial_projectors[: len(self._spatial_target_layers)]
+            )
+        if any(isinstance(proj, missing_types) for proj in active_projectors):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        captured_modules: tuple[nn.Module, ...] = (
+            self.vision_tower,
+            *active_projectors,
+        )
+        # Non-UVA CPU offloading leaves offloaded parameters on CPU outside
+        # forward and stages temporary H2D copies per call; check all
+        # parameters across captured modules (including selective offload).
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in captured_modules
+            for p in module.parameters()
+        )
+        if not weights_on_accelerator:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        # Dynamic FP8 attention scales mutate Python state per forward and
+        # reduce amax across padded tail tiles, so disable graph capture.
+        vm = (
+            self.vision_tower.vision_model
+            if hasattr(self.vision_tower, "vision_model")
+            else self.vision_tower
+        )
+        encoder = getattr(vm, "encoder", None)
+        layers = getattr(encoder, "layers", ())
+        has_dynamic_fp8 = any(
+            bool(
+                getattr(
+                    getattr(getattr(layer, "self_attn", None), "attn", None),
+                    "_fp8_dynamic_scale",
+                    False,
+                )
+            )
+            for layer in layers
+        )
+        if has_dynamic_fp8:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_tile,
+                ),
+            },
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._tokens_per_tile
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max(min_budget, max_budget))
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        pixel_values = mm_kwargs["pixel_values"]
+        image_sizes = self._resolve_image_sizes(
+            self._image_sizes_to_cpu(mm_kwargs.get("image_sizes")),
+            pixel_values,
+        )
+        tiles_per_image = self._get_image_num_patches(pixel_values, image_sizes)
+        tokens_per_tile = self._tokens_per_tile
+        return [
+            EncoderItemSpec(
+                input_size=num_tiles,
+                output_tokens=self._get_output_tokens_for_image(
+                    image_sizes[i], num_tiles
+                ),
+                path_output_tokens={"default": num_tiles * tokens_per_tile},
+            )
+            for i, num_tiles in enumerate(tiles_per_image)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        image_sizes = self._image_sizes_to_cpu(mm_kwargs.get("image_sizes"))
+
+        if isinstance(pixel_values, list):
+            num_items = len(pixel_values)
+        elif pixel_values.dim() == 5:
+            num_items = int(pixel_values.shape[0])
+        else:
+            num_items = len(self._resolve_image_sizes(image_sizes, pixel_values))
+
+        if indices and indices == list(range(num_items)):
+            selected: dict[str, Any] = {"pixel_values": pixel_values}
+            if "image_sizes" in mm_kwargs:
+                selected["image_sizes"] = image_sizes
+            return selected
+
+        if isinstance(pixel_values, list):
+            selected_pv: torch.Tensor | list[torch.Tensor] = [
+                pixel_values[i] for i in indices
+            ]
+        elif pixel_values.dim() == 5:
+            selected_pv = pixel_values[indices] if indices else pixel_values[:0]
+        else:
+            if not indices:
+                selected_pv = pixel_values[:0]
+            else:
+                resolved_sizes = self._resolve_image_sizes(image_sizes, pixel_values)
+                patches = self._get_image_num_patches(pixel_values, resolved_sizes)
+                cum = [0]
+                for n in patches:
+                    cum.append(cum[-1] + n)
+                selected_pv = torch.cat(
+                    [pixel_values[cum[i] : cum[i + 1]] for i in indices], dim=0
+                )
+
+        selected = {"pixel_values": selected_pv}
+        if "image_sizes" in mm_kwargs:
+            if image_sizes is None:
+                selected["image_sizes"] = None
+            elif isinstance(image_sizes, torch.Tensor):
+                selected["image_sizes"] = (
+                    image_sizes[indices] if indices else image_sizes[:0]
+                )
+            else:
+                selected["image_sizes"] = [image_sizes[i] for i in indices]
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        del max_batch_size, max_frames_per_batch, path, axis_keys
+        num_tiles = max(token_budget // self._tokens_per_tile, 1)
+        image_size = self.config.vision_config.image_size
+        input_norm = getattr(self, "input_norm", None)
+        input_dtype = (
+            input_norm.input_dtype
+            if input_norm is not None and input_norm.input_dtype is not None
+            else dtype
+        )
+        dummy_pixel_values = torch.zeros(
+            num_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=input_dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": dummy_pixel_values}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        del max_batch_size, max_frames_per_batch, path
+        pixel_values = mm_kwargs["pixel_values"]
+        image_sizes = self._resolve_image_sizes(
+            mm_kwargs.get("image_sizes"), pixel_values
+        )
+        image_num_patches = self._get_image_num_patches(pixel_values, image_sizes)
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "pixel_values": self._stack_pixel_values(
+                    pixel_values, image_num_patches
+                )
+            }
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self._encode_stacked_tiles(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        pixel_values = mm_kwargs["pixel_values"]
+        image_sizes = self._resolve_image_sizes(
+            mm_kwargs.get("image_sizes"), pixel_values
+        )
+        image_num_patches = self._get_image_num_patches(pixel_values, image_sizes)
+        return self._encode_stacked_tiles(
+            self._stack_pixel_values(pixel_values, image_num_patches)
+        )
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        del per_item_out_tokens
+        assert batch_mm_kwargs is not None
+        output = outputs["default"]
+        pixel_values = batch_mm_kwargs["pixel_values"]
+        image_sizes = self._resolve_image_sizes(
+            batch_mm_kwargs.get("image_sizes"), pixel_values
+        )
+        tiles_per_image = self._get_image_num_patches(pixel_values, image_sizes)
+
+        per_image_tiles: list[torch.Tensor] = []
+        tile_offset = 0
+        for num_tiles in tiles_per_image:
+            per_image_tiles.append(output[tile_offset : tile_offset + num_tiles])
+            tile_offset += num_tiles
+
+        merged_features = self._pack_and_unpad_image_features(
+            per_image_tiles, image_sizes
+        )
+        output_ptr = output.untyped_storage().data_ptr()
+        for orig_idx, merged in zip(indices, merged_features):
+            if clone and merged.untyped_storage().data_ptr() == output_ptr:
+                merged = merged.clone()
+            dest[orig_idx] = merged
