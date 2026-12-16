@@ -1817,6 +1817,8 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path, monkeypatch):
 
         # 4D single-tile tensor (1, 3, 64, 64): image_size_to_num_patches yields
         # 2, so _get_image_num_patches must clamp to 1 for both eager and graph.
+        # Use _get_all_layer_features directly for rank-4 eager parity since
+        # LlavaNextImagePixelInputs requires rank-5 tensors or list[Tensor].
         single_4d_batch = {
             "pixel_values": make_padded_tiles(1, 1, 83),
             "image_sizes": torch.tensor([[64, 64]]),
@@ -1826,7 +1828,14 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path, monkeypatch):
         assert specs_4d[0].input_size == 1
         assert specs_4d[0].output_tokens == 17
         assert specs_4d[0].get_path_output_tokens("default") == 16
-        eager_4d = model.embed_multimodal(**single_4d_batch)
+        _, eager_4d = model._get_all_layer_features(
+            single_4d_batch["pixel_values"], single_4d_batch["image_sizes"]
+        )
+        eager_4d_list = model.embed_multimodal(
+            pixel_values=[single_4d_batch["pixel_values"]],
+            image_sizes=single_4d_batch["image_sizes"],
+        )
+        torch.testing.assert_close(eager_4d[0], eager_4d_list[0], rtol=0.0, atol=0.0)
         before = mgr.get_cumulative_stats()
         cg_4d = mgr.execute(single_4d_batch)
         after = mgr.get_cumulative_stats()
@@ -1834,6 +1843,31 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path, monkeypatch):
         assert after["graph_misses"] - before["graph_misses"] == 0
         assert cg_4d[0].shape == (17, 128 * 8)
         torch.testing.assert_close(cg_4d[0], eager_4d[0], rtol=0.016, atol=0.016)
+
+        # 4D padded single-image tensor (5 tiles with NaN tail, 3 valid for
+        # [20, 128]): exercises the 4D truncation branch in _stack_pixel_values.
+        padded_4d_batch = {
+            "pixel_values": make_padded_tiles(3, 5, 89),
+            "image_sizes": torch.tensor([[20, 128]]),
+        }
+        specs_padded_4d = model.get_encoder_cudagraph_item_specs(padded_4d_batch)
+        assert len(specs_padded_4d) == 1
+        assert specs_padded_4d[0].input_size == 3
+        assert specs_padded_4d[0].output_tokens == 34
+        assert specs_padded_4d[0].get_path_output_tokens("default") == 48
+        _, eager_padded_4d = model._get_all_layer_features(
+            padded_4d_batch["pixel_values"], padded_4d_batch["image_sizes"]
+        )
+        before = mgr.get_cumulative_stats()
+        cg_padded_4d = mgr.execute(padded_4d_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 1
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        assert cg_padded_4d[0].shape == (34, 128 * 8)
+        assert torch.isfinite(cg_padded_4d[0]).all()
+        torch.testing.assert_close(
+            cg_padded_4d[0], eager_padded_4d[0], rtol=0.016, atol=0.016
+        )
 
         # Enforce zero GPU<->CPU sync during replay/postprocess even when
         # image_sizes is passed on GPU.
