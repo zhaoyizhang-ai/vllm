@@ -1605,353 +1605,20 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             assert last_model.get_encoder_cudagraph_config().modalities == []
 
 
-def test_granite4_vision_encoder_cudagraph_protocol():
-    """Fast CPU unit test for Granite4Vision SupportsEncoderCudaGraph protocol."""
-    from fractions import Fraction
-    from types import SimpleNamespace
-
-    import torch
-    import torch.nn as nn
-
-    from vllm.model_executor.models.granite4_vision import (
-        Granite4VisionForConditionalGeneration,
-        WindowQFormerDownsampler,
-    )
-    from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
-    from vllm.model_executor.models.utils import PPMissingLayer, StageMissingLayer
-    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
-
-    class _MockVisionLayer(nn.Module):
-        def __init__(self, hidden_size: int):
-            super().__init__()
-            self.linear = nn.Linear(hidden_size, hidden_size)
-            self.self_attn = SimpleNamespace(
-                attn=SimpleNamespace(_fp8_dynamic_scale=False)
-            )
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return x + self.linear(x)
-
-    class _MockVisionEncoder(nn.Module):
-        def __init__(self, hidden_size: int):
-            super().__init__()
-            self.layers = nn.ModuleList(
-                [_MockVisionLayer(hidden_size) for _ in range(4)]
-            )
-
-        def forward(
-            self, inputs_embeds: torch.Tensor, return_all_hidden_states: bool = True
-        ) -> list[torch.Tensor]:
-            assert return_all_hidden_states
-            states = [inputs_embeds]
-            h = inputs_embeds
-            for layer in self.layers:
-                h = layer(h)
-                states.append(h)
-            return states
-
-    class _MockVisionModel(nn.Module):
-        def __init__(self, image_size: int, patch_size: int, hidden_size: int):
-            super().__init__()
-            self.patch_conv = nn.Conv2d(
-                3, hidden_size, kernel_size=patch_size, stride=patch_size
-            )
-            self.encoder = _MockVisionEncoder(hidden_size)
-
-        def embeddings(self, pixel_values: torch.Tensor) -> torch.Tensor:
-            return self.patch_conv(pixel_values).flatten(2).transpose(1, 2)
-
-    class _MockVisionTower(nn.Module):
-        def __init__(self, image_size: int, patch_size: int, hidden_size: int):
-            super().__init__()
-            self.vision_model = _MockVisionModel(image_size, patch_size, hidden_size)
-
-    def build_mock_model(
-        *,
-        deepstack_layer_map: list[list[int]] | None = None,
-        spatial_target_layers: list[int] | None = None,
-    ) -> Granite4VisionForConditionalGeneration:
-        if deepstack_layer_map is None:
-            deepstack_layer_map = [[-4, 0], [-3, 1], [-2, 2], [-1, 3]]
-        if spatial_target_layers is None:
-            spatial_target_layers = [4, 5, 6, 7]
-
-        cfg = SimpleNamespace(
-            vision_config=SimpleNamespace(
-                image_size=64,
-                patch_size=8,
-                hidden_size=128,
-            ),
-            text_config=SimpleNamespace(hidden_size=64),
-            downsample_rate="2/4",
-            projector_dropout=0.0,
-            vision_feature_select_strategy="full",
-            deepstack_layer_map=deepstack_layer_map,
-            spatial_vision_layer=-1,
-            spatial_target_layers=spatial_target_layers,
-            image_grid_pinpoints=[[64, 64], [64, 128], [128, 64], [128, 128]],
-        )
-        m = object.__new__(Granite4VisionForConditionalGeneration)
-        nn.Module.__init__(m)
-        m.config = cfg
-        m._deepstack_layer_map = cfg.deepstack_layer_map
-        m._spatial_vision_layer = cfg.spatial_vision_layer
-        m._spatial_target_layers = cfg.spatial_target_layers
-        m._vision_feature_select_strategy = cfg.vision_feature_select_strategy
-        m._downsample_rate = Fraction(cfg.downsample_rate)
-        m._ds_layer_indices = [
-            llm_layer for _, llm_layer in cfg.deepstack_layer_map
-        ] + list(cfg.spatial_target_layers)
-
-        torch.manual_seed(0)
-        m.vision_tower = _MockVisionTower(64, 8, 128)
-        m.image_newline = nn.Parameter(torch.randn(64) * 0.1)
-        m.layerwise_projectors = nn.ModuleList(
-            [WindowQFormerDownsampler(cfg) for _ in range(len(cfg.deepstack_layer_map))]
-        )
-        m.spatial_projectors = nn.ModuleList(
-            [WindowQFormerDownsampler(cfg, spatial_offset=i) for i in range(4)]
-        )
-        return m.eval()
-
-    model = build_mock_model()
-    assert isinstance(model, SupportsEncoderCudaGraph)
-    assert model._tokens_per_tile == 16
-
-    # CPU parameters must cleanly disable CUDA graph capture.
-    cpu_cfg = model.get_encoder_cudagraph_config()
-    assert cpu_cfg.modalities == []
-    assert cpu_cfg.out_hidden_size == 64 * 8
-
-    # Budget range & tile-multiple budgets.
-    mock_vllm_cfg = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=144),
-        model_config=SimpleNamespace(max_model_len=2048),
-    )
-    assert model.get_encoder_cudagraph_budget_range(mock_vllm_cfg) == (16, 144)
-    assert EncoderCudaGraphManager._item_multiple_budgets(16, 144) == [
-        16 * i for i in range(1, 10)
-    ]
-    small_vllm_cfg = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
-        model_config=SimpleNamespace(max_model_len=8),
-    )
-    assert model.get_encoder_cudagraph_budget_range(small_vllm_cfg) == (16, 16)
-
-    # Dummy capture inputs (default dtype and input_norm override).
-    cap_in = model.prepare_encoder_cudagraph_capture_inputs(
-        token_budget=80,
-        max_batch_size=3,
-        max_frames_per_batch=0,
-        device=torch.device("cpu"),
-        dtype=torch.float32,
-    )
-    assert cap_in.values["pixel_values"].shape == (5, 3, 64, 64)
-    assert cap_in.values["pixel_values"].dtype == torch.float32
-
-    model.input_norm = SimpleNamespace(input_dtype=torch.uint8)
-    cap_uint8 = model.prepare_encoder_cudagraph_capture_inputs(
-        token_budget=32,
-        max_batch_size=2,
-        max_frames_per_batch=0,
-        device=torch.device("cpu"),
-        dtype=torch.bfloat16,
-    )
-    assert cap_uint8.values["pixel_values"].shape == (2, 3, 64, 64)
-    assert cap_uint8.values["pixel_values"].dtype == torch.uint8
-    del model.input_norm
-
-    # PP missing layers and dynamic FP8 safety.
-    pp_model = build_mock_model()
-    pp_model.vision_tower = StageMissingLayer("image_tower", pp_model.vision_tower)
-    assert pp_model.get_encoder_cudagraph_config().modalities == []
-
-    pp_proj_model = build_mock_model()
-    pp_proj_model.layerwise_projectors = PPMissingLayer()
-    assert pp_proj_model.get_encoder_cudagraph_config().modalities == []
-
-    pp_spatial_model = build_mock_model()
-    pp_spatial_model.spatial_projectors[0] = PPMissingLayer()
-    assert pp_spatial_model.get_encoder_cudagraph_config().modalities == []
-
-    empty_levels_model = build_mock_model(
-        deepstack_layer_map=[], spatial_target_layers=[]
-    )
-    assert empty_levels_model.get_encoder_cudagraph_config().modalities == []
-
-    # Alternate config (2 layerwise + 2 spatial = 4 levels) derives hidden size.
-    four_level_model = build_mock_model(
-        deepstack_layer_map=[[-3, 0], [-1, 1]], spatial_target_layers=[2, 3]
-    )
-    assert four_level_model.get_encoder_cudagraph_config().out_hidden_size == 64 * 4
-
-    # Item specs, selection (including empty DP shard), capture-path forward,
-    # eager forward, and postprocessing parity across list, 5D, and 4D layouts.
-    def make_padded_tiles(valid: int, padded: int, seed: int) -> torch.Tensor:
-        gen = torch.Generator().manual_seed(seed)
-        t = torch.full((padded, 3, 64, 64), float("nan"), dtype=torch.float32)
-        t[:valid] = torch.randn((valid, 3, 64, 64), generator=gen, dtype=torch.float32)
-        return t
-
-    with torch.inference_mode():
-        # 1-tile, extreme aspect ratio (3 valid padded to 5 with NaNs), 2x2 (5 valid).
-        list_batch = {
-            "pixel_values": [
-                make_padded_tiles(1, 1, 11),
-                make_padded_tiles(3, 5, 23),
-                make_padded_tiles(5, 5, 37),
-            ],
-            "image_sizes": torch.tensor([[64, 64], [20, 128], [128, 128]]),
-        }
-        specs = model.get_encoder_cudagraph_item_specs(list_batch)
-        assert [s.input_size for s in specs] == [1, 3, 5]
-        assert [s.get_path_output_tokens("default") for s in specs] == [16, 48, 80]
-        assert [s.output_tokens for s in specs] == [17, 34, 88]
-
-        # Empty selection (used when a DP rank receives 0 items).
-        empty_sel = model.select_encoder_cudagraph_items(list_batch, [])
-        assert model.get_encoder_cudagraph_item_specs(empty_sel) == []
-
-        # Reordered selection + simulated capture buffer replay + postprocess.
-        order = [2, 1, 0]
-        reordered = model.select_encoder_cudagraph_items(list_batch, order)
-        replay = model.prepare_encoder_cudagraph_replay_buffers(
-            reordered, max_batch_size=3, max_frames_per_batch=0
-        )
-        assert replay.values["pixel_values"].shape == (9, 3, 64, 64)
-        assert torch.isfinite(replay.values["pixel_values"]).all()
-
-        # Simulate padded buffer of 10 tiles with trailing zeros.
-        padded_in = torch.zeros(10, 3, 64, 64, dtype=torch.float32)
-        padded_in[:9].copy_(replay.values["pixel_values"])
-        captured_out = model.encoder_cudagraph_forward({"pixel_values": padded_in})
-        assert captured_out.shape == (10, 16, 64 * 8)
-
-        dest: dict[int, torch.Tensor] = {}
-        model.postprocess_encoder_output(
-            {"default": captured_out},
-            order,
-            [s.output_tokens for s in specs],
-            dest,
-            clone=True,
-            batch_mm_kwargs=reordered,
-        )
-        cg_outputs = [dest[i] for i in range(3)]
-        # Overwrite captured output buffer to verify buffer isolation.
-        captured_out.fill_(float("nan"))
-
-        eager_outputs = model.embed_multimodal(**list_batch)
-        assert len(cg_outputs) == len(eager_outputs) == 3
-        for spec, actual, ref in zip(specs, cg_outputs, eager_outputs):
-            assert actual.shape == (spec.output_tokens, 64 * 8)
-            assert torch.isfinite(actual).all()
-            torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-5)
-
-        # Verify exact bit-for-bit parity (max_abs_diff == 0.0) on identical
-        # tile ordering against both embed_multimodal and the reference
-        # per-level unpad loop.
-        stacked_pv = model._stack_pixel_values(list_batch["pixel_values"], [1, 3, 5])
-        exact_raw = model.encoder_cudagraph_forward({"pixel_values": stacked_pv})
-        exact_dest: dict[int, torch.Tensor] = {}
-        model.postprocess_encoder_output(
-            {"default": exact_raw},
-            [0, 1, 2],
-            [s.output_tokens for s in specs],
-            exact_dest,
-            clone=True,
-            batch_mm_kwargs=list_batch,
-        )
-        exact_cg = [exact_dest[i] for i in range(3)]
-        for actual, ref in zip(exact_cg, eager_outputs):
-            torch.testing.assert_close(actual, ref, rtol=0.0, atol=0.0)
-
-        all_hs = model._get_vision_hidden_states(stacked_pv)
-        ref_levels: list[list[torch.Tensor]] = []
-        for idx, (v_layer, _) in enumerate(model._deepstack_layer_map):
-            proj = model.layerwise_projectors[idx](all_hs[v_layer])
-            ref_levels.append(
-                model._pack_and_unpad_image_features(
-                    torch.split(proj, [1, 3, 5], dim=0), list_batch["image_sizes"]
-                )
-            )
-        spatial_h = all_hs[model._spatial_vision_layer]
-        for idx in range(len(model._spatial_target_layers)):
-            proj = model.spatial_projectors[idx](spatial_h)
-            ref_levels.append(
-                model._pack_and_unpad_image_features(
-                    torch.split(proj, [1, 3, 5], dim=0), list_batch["image_sizes"]
-                )
-            )
-        ref_per_image = [
-            torch.cat([lvl[i] for lvl in ref_levels], dim=-1) for i in range(3)
-        ]
-        for actual, ref in zip(exact_cg, ref_per_image):
-            torch.testing.assert_close(actual, ref, rtol=0.0, atol=0.0)
-
-        # Stacked 5D padded tensor & 4D pre-stacked tensor parity with eager_forward.
-        stacked_5d_batch = {
-            "pixel_values": torch.stack(
-                [make_padded_tiles(3, 5, 41), make_padded_tiles(3, 5, 53)], dim=0
-            ),
-            "image_sizes": torch.tensor([[20, 128], [128, 64]]),
-        }
-        eager_5d = model.embed_multimodal(**stacked_5d_batch)
-        raw_5d = model.encoder_eager_forward(stacked_5d_batch)
-        dest_5d: dict[int, torch.Tensor] = {}
-        model.postprocess_encoder_output(
-            {"default": raw_5d},
-            [0, 1],
-            [
-                s.output_tokens
-                for s in model.get_encoder_cudagraph_item_specs(stacked_5d_batch)
-            ],
-            dest_5d,
-            clone=True,
-            batch_mm_kwargs=stacked_5d_batch,
-        )
-        for i in range(2):
-            torch.testing.assert_close(dest_5d[i], eager_5d[i], rtol=0.0, atol=0.0)
-
-        stacked_4d_batch = {
-            "pixel_values": torch.cat(
-                [
-                    stacked_5d_batch["pixel_values"][0, :3],
-                    stacked_5d_batch["pixel_values"][1, :3],
-                ],
-                dim=0,
-            ),
-            "image_sizes": stacked_5d_batch["image_sizes"],
-        }
-        reordered_4d = model.select_encoder_cudagraph_items(stacked_4d_batch, [1, 0])
-        raw_4d = model.encoder_eager_forward(reordered_4d)
-        dest_4d: dict[int, torch.Tensor] = {}
-        model.postprocess_encoder_output(
-            {"default": raw_4d},
-            [1, 0],
-            [
-                s.output_tokens
-                for s in model.get_encoder_cudagraph_item_specs(stacked_4d_batch)
-            ],
-            dest_4d,
-            clone=True,
-            batch_mm_kwargs=reordered_4d,
-        )
-        for i in range(2):
-            torch.testing.assert_close(dest_4d[i], eager_5d[i], rtol=1e-5, atol=1e-5)
-
-
 @pytest.mark.core_model
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
 )
-def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
+def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path, monkeypatch):
     """Verify Granite4VisionForConditionalGeneration encoder graph capture,
-    replay, padding-tile stripping, spatial_unpad postprocessing, buffer
-    isolation, eager fallback, and PP/CPU-offload guards."""
+    explicit budget honoring, padding-tile stripping, 4D single-tile clamping,
+    zero-sync replay, spatial_unpad postprocessing, buffer isolation, eager
+    fallback, and PP/FP8/CPU-offload guards."""
     import json
 
     import torch
 
+    import vllm.utils.gpu_sync_debug as gpu_sync_debug
     from vllm.config import (
         CompilationConfig,
         ModelConfig,
@@ -1962,7 +1629,7 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
     from vllm.model_executor.models.granite4_vision import (
         Granite4VisionForConditionalGeneration,
     )
-    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.model_executor.models.utils import PPMissingLayer, StageMissingLayer
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
     from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
@@ -2017,20 +1684,22 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
         )
     )
     device = torch.device(current_platform.device_type, 0)
-    dtype = torch.bfloat16
+    use_bf16 = current_platform.is_rocm() or current_platform.has_device_capability(80)
+    dtype_str = "bfloat16" if use_bf16 else "float16"
+    dtype = torch.bfloat16 if use_bf16 else torch.float16
 
     # orig_side = 64 // 8 = 8; downsampled_side = 4 -> tokens_per_tile = 16.
-    # budget = 144 covers up to 9 tiles with exact tile-multiple buckets.
+    # Explicit budgets [16, 96, 144] correspond to 1, 6, and 9 tiles.
     vllm_cfg = VllmConfig(
         model_config=ModelConfig(
             str(cfg_dir),
-            dtype="bfloat16",
+            dtype=dtype_str,
             max_model_len=2048,
             skip_tokenizer_init=True,
         ),
         compilation_config=CompilationConfig(
             cudagraph_mm_encoder=True,
-            encoder_cudagraph_token_budgets=[144],
+            encoder_cudagraph_token_budgets=[16, 96, 144],
             encoder_cudagraph_max_vision_items_per_batch=3,
         ),
     )
@@ -2051,12 +1720,13 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
     cg_cfg = model.get_encoder_cudagraph_config()
     assert cg_cfg.modalities == ["image"]
     assert cg_cfg.out_hidden_size == 128 * 8
-    assert cg_cfg.paths["default"].min_token_budget == 16
+    assert cg_cfg.paths["default"].min_token_budget is None
 
     mgr = EncoderCudaGraphManager(
         vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
     )
-    assert mgr.path_token_budgets["default"] == [16 * i for i in range(1, 10)]
+    assert mgr.path_token_budgets["default"] == [16, 96, 144]
+    assert mgr.get_num_graphs_to_capture() == 3
 
     with graph_capture(device=device):
         mgr.capture(graph_pool=current_platform.graph_pool_handle())
@@ -2090,6 +1760,10 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
         assert [s.get_path_output_tokens("default") for s in specs] == [16, 48, 80]
         assert [s.output_tokens for s in specs] == [17, 34, 88]
 
+        # Empty selection (used when a DP rank receives 0 items).
+        empty_list = model.select_encoder_cudagraph_items(list_batch, [])
+        assert model.get_encoder_cudagraph_item_specs(empty_list) == []
+
         eager_list = model.embed_multimodal(**list_batch)
         before = mgr.get_cumulative_stats()
         cg_list = mgr.execute(list_batch)
@@ -2102,14 +1776,35 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
             torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
         saved_first = [t.clone() for t in cg_list]
 
+        # Packed single-pass _pack_and_unpad_image_features must match the
+        # reference per-level unpad loop bit-for-bit.
+        stacked_pv = model._stack_pixel_values(list_batch["pixel_values"], [1, 3, 5])
+        packed_tiles = model._encode_stacked_tiles(stacked_pv)
+        packed_unpad = model._pack_and_unpad_image_features(
+            torch.split(packed_tiles, [1, 3, 5], dim=0), list_batch["image_sizes"]
+        )
+        ref_levels = [
+            model._pack_and_unpad_image_features(
+                torch.split(lvl_t, [1, 3, 5], dim=0), list_batch["image_sizes"]
+            )
+            for lvl_t in packed_tiles.split(128, dim=-1)
+        ]
+        for img_idx, actual in enumerate(packed_unpad):
+            ref = torch.cat([lvl[img_idx] for lvl in ref_levels], dim=-1)
+            torch.testing.assert_close(actual, ref, rtol=0.0, atol=0.0)
+
         # Stacked 5D padded tensor batch (2 images x 3 valid tiles padded to 5
-        # with NaN tails = 6 valid tiles -> budget 96).
+        # with NaN tails = 6 valid tiles -> budget 96; [20, 128] has 34 tokens
+        # vs [128, 64] 56 tokens, exercising [1, 0] view-based reordering).
         stacked_batch = {
             "pixel_values": torch.stack(
                 [make_padded_tiles(3, 5, 41), make_padded_tiles(3, 5, 53)], dim=0
             ),
             "image_sizes": torch.tensor([[20, 128], [128, 64]]),
         }
+        empty_5d = model.select_encoder_cudagraph_items(stacked_batch, [])
+        assert model.get_encoder_cudagraph_item_specs(empty_5d) == []
+
         eager_stacked = model.embed_multimodal(**stacked_batch)
         before = mgr.get_cumulative_stats()
         cg_stacked = mgr.execute(stacked_batch)
@@ -2120,14 +1815,40 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
             assert torch.isfinite(actual).all()
             torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
 
-        # GPU-resident image_sizes must not trigger D2H sync during replay or
-        # postprocessing under VLLM_GPU_SYNC_CHECK=error.
+        # 4D single-tile tensor (1, 3, 64, 64): image_size_to_num_patches yields
+        # 2, so _get_image_num_patches must clamp to 1 for both eager and graph.
+        single_4d_batch = {
+            "pixel_values": make_padded_tiles(1, 1, 83),
+            "image_sizes": torch.tensor([[64, 64]]),
+        }
+        specs_4d = model.get_encoder_cudagraph_item_specs(single_4d_batch)
+        assert len(specs_4d) == 1
+        assert specs_4d[0].input_size == 1
+        assert specs_4d[0].output_tokens == 17
+        assert specs_4d[0].get_path_output_tokens("default") == 16
+        eager_4d = model.embed_multimodal(**single_4d_batch)
+        before = mgr.get_cumulative_stats()
+        cg_4d = mgr.execute(single_4d_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 1
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        assert cg_4d[0].shape == (17, 128 * 8)
+        torch.testing.assert_close(cg_4d[0], eager_4d[0], rtol=0.016, atol=0.016)
+
+        # Enforce zero GPU<->CPU sync during replay/postprocess even when
+        # image_sizes is passed on GPU.
         gpu_sizes_batch = {
             "pixel_values": stacked_batch["pixel_values"],
             "image_sizes": stacked_batch["image_sizes"].to(device),
         }
         before = mgr.get_cumulative_stats()
-        cg_gpu_sizes = mgr.execute(gpu_sizes_batch)
+        with monkeypatch.context() as mp:
+            mp.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
+            mp.setattr(gpu_sync_debug, "_sync_check_enabled", False)
+            gpu_sync_debug.enable_gpu_sync_check()
+            cg_gpu_sizes = gpu_sync_debug.with_gpu_sync_check(mgr.execute)(
+                gpu_sizes_batch
+            )
         after = mgr.get_cumulative_stats()
         assert after["graph_hits"] - before["graph_hits"] == 2
         assert after["graph_misses"] - before["graph_misses"] == 0
@@ -2154,12 +1875,25 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
         for actual, ref in zip(fallback_out, eager_overflow):
             torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
 
-    # Dynamic FP8 attention scaling must disable CUDA graph capture.
+    # Dynamic FP8 attention scaling, empty/alternate levels, PP missing layers,
+    # and CPU offloading must all be handled cleanly.
     attn0 = model.vision_tower.vision_model.encoder.layers[0].self_attn.attn
     attn0._fp8_dynamic_scale = True
     assert model.get_encoder_cudagraph_config().modalities == []
     attn0._fp8_dynamic_scale = False
     assert model.get_encoder_cudagraph_config().modalities == ["image"]
+
+    saved_ds_indices = model._ds_layer_indices
+    model._ds_layer_indices = saved_ds_indices[:4]
+    assert model.get_encoder_cudagraph_config().out_hidden_size == 128 * 4
+    model._ds_layer_indices = []
+    assert model.get_encoder_cudagraph_config().modalities == []
+    model._ds_layer_indices = saved_ds_indices
+
+    saved_spatial0 = model.spatial_projectors[0]
+    model.spatial_projectors[0] = PPMissingLayer()
+    assert model.get_encoder_cudagraph_config().modalities == []
+    model.spatial_projectors[0] = saved_spatial0
 
     with gpu_sync_allowed():
         model.spatial_projectors[0].out_linear.to("cpu")

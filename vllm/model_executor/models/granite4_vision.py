@@ -61,7 +61,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
-    EncoderCudaGraphPathConfig,
     EncoderCudaGraphReplayBuffers,
     EncoderItemSpec,
 )
@@ -676,6 +675,8 @@ class Granite4VisionForConditionalGeneration(
         if pixel_values.dim() == 5:
             max_tiles = int(pixel_values.shape[1])
             return [min(max_tiles, np_) for np_ in expected]
+        if len(expected) == 1:
+            return [min(int(pixel_values.shape[0]), expected[0])]
         return expected
 
     @staticmethod
@@ -684,6 +685,8 @@ class Granite4VisionForConditionalGeneration(
         image_num_patches: list[int],
     ) -> torch.Tensor:
         if isinstance(pixel_values, list):
+            if not pixel_values:
+                return torch.empty(0)
             if len(pixel_values) == 1:
                 return pixel_values[0][: image_num_patches[0]]
             return torch.cat(
@@ -700,6 +703,9 @@ class Granite4VisionForConditionalGeneration(
                 [pv[:np_] for pv, np_ in zip(pixel_values, image_num_patches)],
                 dim=0,
             )
+        total_tiles = sum(image_num_patches)
+        if pixel_values.shape[0] != total_tiles:
+            return pixel_values[:total_tiles]
         return pixel_values
 
     def _get_output_tokens_for_image(
@@ -1161,11 +1167,6 @@ class Granite4VisionForConditionalGeneration(
             modalities=["image"],
             buffer_keys=["pixel_values"],
             out_hidden_size=out_hidden_size,
-            paths={
-                "default": EncoderCudaGraphPathConfig(
-                    min_token_budget=self._tokens_per_tile,
-                ),
-            },
         )
 
     def get_encoder_cudagraph_budget_range(
@@ -1227,7 +1228,12 @@ class Granite4VisionForConditionalGeneration(
                 pixel_values[i] for i in indices
             ]
         elif pixel_values.dim() == 5:
-            selected_pv = pixel_values[indices] if indices else pixel_values[:0]
+            # Return per-image 4D views instead of fancy-indexing the padded 5D
+            # tensor, avoiding a full copy + H2D index transfer; _stack_pixel_values
+            # slices each view's valid tiles directly.
+            selected_pv = (
+                [pixel_values[i] for i in indices] if indices else pixel_values[:0]
+            )
         else:
             if not indices:
                 selected_pv = pixel_values[:0]
@@ -1266,7 +1272,15 @@ class Granite4VisionForConditionalGeneration(
         del max_batch_size, max_frames_per_batch, path, axis_keys
         num_tiles = max(token_budget // self._tokens_per_tile, 1)
         image_size = self.config.vision_config.image_size
+        num_channels = getattr(self.config.vision_config, "num_channels", 3)
         input_norm = getattr(self, "input_norm", None)
+        if input_norm is None or input_norm.input_dtype is None:
+            vm = (
+                self.vision_tower.vision_model
+                if hasattr(self.vision_tower, "vision_model")
+                else self.vision_tower
+            )
+            input_norm = getattr(vm, "input_norm", None)
         input_dtype = (
             input_norm.input_dtype
             if input_norm is not None and input_norm.input_dtype is not None
@@ -1274,7 +1288,7 @@ class Granite4VisionForConditionalGeneration(
         )
         dummy_pixel_values = torch.zeros(
             num_tiles,
-            3,
+            num_channels,
             image_size,
             image_size,
             device=device,
